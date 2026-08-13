@@ -31,6 +31,10 @@ pub struct MockerMetrics {
     pub vllm_preemptions_total: u64,
     pub sglang_cache_hit_tokens: u64,
     pub sglang_cache_total_tokens: u64,
+    pub num_waiting_uncached_tokens: u64,
+    pub num_used_tokens: u64,
+    pub num_total_tokens: u64,
+    pub gen_throughput: f64,
 }
 
 impl MockerMetrics {
@@ -68,6 +72,7 @@ impl MockerMetrics {
             vllm_preemptions_total,
             sglang_cache_hit_tokens,
             sglang_cache_total_tokens,
+            ..Default::default()
         }
     }
 }

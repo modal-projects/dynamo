@@ -448,6 +448,10 @@ impl LiveBoundaryCore for SglangCore {
         pass_metrics.gpu_cache_usage_perc = current.gpu_cache_usage_perc;
         pass_metrics.running_requests = current.running_requests;
         pass_metrics.waiting_requests = current.waiting_requests;
+        pass_metrics.num_waiting_uncached_tokens = current.num_waiting_uncached_tokens;
+        pass_metrics.num_used_tokens = current.num_used_tokens;
+        pass_metrics.num_total_tokens = current.num_total_tokens;
+        pass_metrics.gen_throughput = current.gen_throughput;
         pass_metrics
     }
 }

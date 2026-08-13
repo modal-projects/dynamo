@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::common::handoff::HandoffId;
 use crate::common::protocols::{DirectRequest, KvEventPublishers, MockEngineArgs, WorkerType};
+use crate::common::running_mean::RunningMean;
 use crate::common::speculative::{SpeculativeDecodeSampler, normalize_conditional_accept_rates};
 use crate::common::utils::prefill_handoff_transfer_timing;
 use crate::kv_manager::SglangKvManager;
@@ -30,6 +31,8 @@ use crate::scheduler::{
     build_fpm_snapshot, capture_router_event_sink,
 };
 
+const GEN_THROUGHPUT_WINDOW: u16 = 20;
+
 pub(crate) struct SglangCore {
     pub(super) config: SglangConfig,
     dp_rank: u32,
@@ -39,6 +42,8 @@ pub(crate) struct SglangCore {
     pub(super) new_token_ratio: f64,
     pub(super) kv_manager: SglangKvManager,
     speculative_sampler: Option<SpeculativeDecodeSampler>,
+    gen_throughput: RunningMean<f64>,
+    pass_output_tokens: usize,
     kv_event_buffer: Option<CapturedRouterEventBuffer>,
     source_holds: SourceHolds<HeldSglangPrefill>,
     pending_destinations: PendingDestinations<SglangRequest>,
@@ -139,6 +144,8 @@ impl SglangCore {
                 dp_rank,
             ),
             speculative_sampler,
+            gen_throughput: RunningMean::new(GEN_THROUGHPUT_WINDOW),
+            pass_output_tokens: 0,
             kv_event_buffer,
             source_holds: SourceHolds::default(),
             pending_destinations: PendingDestinations::default(),
@@ -503,7 +510,7 @@ impl SglangCore {
     ) -> MockerMetrics {
         let preactivation_destinations =
             self.pending_destinations.len() + self.destination_holds.len();
-        MockerMetrics::from_parts(
+        let mut metrics = MockerMetrics::from_parts(
             self.dp_rank,
             self.active_kv_blocks(),
             self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
@@ -512,7 +519,30 @@ impl SglangCore {
             0,
             sglang_cache_hit_tokens,
             sglang_cache_total_tokens,
-        )
+        );
+        let pending_extend_tokens = self
+            .waiting
+            .iter()
+            .map(|request| request.extend_input_len() as u64)
+            .sum::<u64>()
+            + self
+                .pending_destinations
+                .payloads()
+                .map(|request| request.prompt_len() as u64)
+                .sum::<u64>();
+        metrics.num_used_tokens = self.active_kv_tokens() as u64;
+        metrics.num_total_tokens = metrics.num_used_tokens + pending_extend_tokens;
+        metrics.num_waiting_uncached_tokens = if self.config.worker_type == WorkerType::Decode {
+            0
+        } else {
+            pending_extend_tokens
+        };
+        metrics.gen_throughput = if self.running.is_empty() && self.pass_output_tokens == 0 {
+            0.0
+        } else {
+            self.gen_throughput.mean()
+        };
+        metrics
     }
 
     #[cfg(test)]
@@ -717,6 +747,13 @@ impl SglangCore {
             (decode.end_ms - now_ms) / 1000.0,
         );
 
+        let pass_secs = (decode.end_ms - now_ms) / 1000.0;
+        self.pass_output_tokens = decode.output_signals.len();
+        if pass_secs > 0.0 {
+            self.gen_throughput
+                .push(decode.output_signals.len() as f64 / pass_secs);
+        }
+
         let (accept_length_output_tokens, accept_length_decode_forwards) =
             accept_length_sample(&decode.output_signals);
         debug_assert_sglang_scheduler_state(&self.waiting, &self.running, self.config.block_size);
@@ -744,7 +781,7 @@ impl SglangCore {
         }
     }
 
-    fn active_kv_blocks(&self) -> u64 {
+    fn active_kv_tokens(&self) -> usize {
         let active_reserved = self
             .waiting
             .iter()
@@ -762,7 +799,11 @@ impl SglangCore {
                 .sum::<usize>();
         let actual_used =
             self.kv_manager.cache().total_tokens() - self.kv_manager.cache().available_tokens();
-        (actual_used + active_reserved).div_ceil(self.config.block_size) as u64
+        actual_used + active_reserved
+    }
+
+    fn active_kv_blocks(&self) -> u64 {
+        self.active_kv_tokens().div_ceil(self.config.block_size) as u64
     }
 
     fn promote_prebuilt_ready(&mut self) -> Vec<crate::scheduler::AdmissionEvent> {

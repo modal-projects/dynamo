@@ -7,6 +7,7 @@
 //! This module provides the runtime-dependent engine wrapper.
 
 mod handoff;
+mod loads;
 mod metrics;
 
 use std::collections::HashMap;
@@ -26,7 +27,7 @@ use dashmap::DashMap;
 use dynamo_kv_router::protocols::{KvCacheEvent, StorageTier};
 use dynamo_mocker::common::handoff::HandoffId;
 use dynamo_mocker::common::protocols::{
-    DirectRequest, KvCacheEventSink, KvEventPublishers, MockEngineArgs, OutputSignal,
+    DirectRequest, EngineType, KvCacheEventSink, KvEventPublishers, MockEngineArgs, OutputSignal,
     RawKvEventSink,
 };
 use dynamo_mocker::engine::create_engine;
@@ -414,6 +415,10 @@ impl MockEngine {
             self.scheduler_tasks.clone(),
         )
         .await?;
+
+        if self.engine_args.engine_type == EngineType::Sglang {
+            loads::register_sglang_loads_route(component.drt(), &schedulers, &self.engine_args);
+        }
 
         let _ = self._schedulers.set(schedulers);
 

@@ -82,6 +82,8 @@ pub struct DistributedRuntime {
     // Registry for /engine/* route callbacks
     engine_routes: crate::engine_routes::EngineRouteRegistry,
 
+    system_routes: crate::system_routes::SystemRouteRegistry,
+
     // Backs `/v1/metadata/{model_slug}/{model_suffix}/{filename}`.
     metadata_artifacts: crate::metadata_registry::MetadataArtifactRegistry,
 
@@ -209,6 +211,7 @@ impl DistributedRuntime {
             request_plane,
             local_endpoint_registry: crate::local_endpoint_registry::LocalEndpointRegistry::new(),
             engine_routes: crate::engine_routes::EngineRouteRegistry::new(),
+            system_routes: crate::system_routes::SystemRouteRegistry::new(),
             metadata_artifacts: crate::metadata_registry::MetadataArtifactRegistry::new(),
             event_transport_kind,
         };
@@ -336,6 +339,10 @@ impl DistributedRuntime {
     /// Get the engine route registry for registering custom /engine/* routes
     pub fn engine_routes(&self) -> &crate::engine_routes::EngineRouteRegistry {
         &self.engine_routes
+    }
+
+    pub fn system_routes(&self) -> &crate::system_routes::SystemRouteRegistry {
+        &self.system_routes
     }
 
     pub fn metadata_artifacts(&self) -> &crate::metadata_registry::MetadataArtifactRegistry {

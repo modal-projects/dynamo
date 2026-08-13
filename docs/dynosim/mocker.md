@@ -474,6 +474,49 @@ When prefix caching is enabled, the mocker publishes KV cache events to the dist
 
 Each scheduler publishes metrics about its current state, including the number of active decode blocks per DP rank. The router uses these metrics for load-aware routing decisions.
 
+### SGLang Load Endpoint
+
+When the mocker runs with `--engine-type sglang` and the system HTTP server is enabled (`DYN_SYSTEM_PORT` set), each worker serves SGLang's load endpoint at `GET /v1/loads` on its system port. This lets load-aware routers poll mock workers exactly as they poll real SGLang servers.
+
+Each DP-rank scheduler publishes a load snapshot on every scheduling pass, so polling is cheap and always reflects the latest scheduler state. The response matches SGLang's format:
+
+```bash
+curl "http://<worker-host>:${DYN_SYSTEM_PORT}/v1/loads?include=core"
+```
+
+```json
+{
+  "timestamp": "2026-01-01T00:00:00.000000+00:00",
+  "version": "1.3.1",
+  "loads": [
+    {
+      "dp_rank": 0,
+      "num_running_reqs": 3,
+      "num_waiting_reqs": 5,
+      "num_waiting_uncached_tokens": 512,
+      "num_used_tokens": 512,
+      "num_total_tokens": 1024,
+      "max_total_num_tokens": 262144,
+      "max_running_requests": 256,
+      "token_usage": 0.25,
+      "gen_throughput": 123.46,
+      "cache_hit_rate": 0.4,
+      "utilization": 0.2778
+    }
+  ]
+}
+```
+
+Query parameters mirror SGLang:
+
+| Parameter | Values | Description |
+|-----------|--------|-------------|
+| `include` | `core`, `memory`, `spec`, `lora`, `disagg`, `queues`, `all` (default `all`) | Sections to include. The mocker emulates only the core field set, which is always returned; other section names are accepted but add nothing. Invalid names return `400`. |
+| `dp_rank` | integer | Return the snapshot for one DP rank only. Out-of-range values return an empty `loads` list. |
+| `format` | `json` (default), `prometheus` | Response format. `prometheus` renders the core metrics as `sglang_*` gauges with a `dp_rank` label. |
+
+Field semantics follow SGLang: `num_total_tokens` (used plus pending unallocated tokens) is the DP-balance key, `token_usage` is the KV pool usage ratio, and `utilization` is `-1` on prefill workers and `token_usage / 0.9` elsewhere. The `gen_throughput` value is the simulated decode throughput averaged over recent passes and drops to `0` when the engine is idle.
+
 ## Testing Scenarios
 
 The mocker is particularly useful for:

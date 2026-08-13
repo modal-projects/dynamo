@@ -229,9 +229,9 @@ pub async fn spawn_system_status_server(
     );
 
     let app = app
-        .fallback(|| async {
-            tracing::info!("[fallback handler] called");
-            (StatusCode::NOT_FOUND, "Route not found").into_response()
+        .fallback({
+            let state = Arc::clone(&server_state);
+            move |req| system_route_fallback(state, req)
         })
         .layer(TraceLayer::new_for_http().make_span_with(make_system_request_span));
 
@@ -636,6 +636,41 @@ fn parse_lora_response(response_data: &serde_json::Value) -> LoraResponse {
     }
 }
 
+#[tracing::instrument(skip_all, level = "trace", fields(path = %req.uri().path()))]
+async fn system_route_fallback(
+    state: Arc<SystemStatusState>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    if req.method() == axum::http::Method::GET {
+        let path = req.uri().path();
+        if let Some(callback) = state.drt().system_routes().get(path) {
+            let query = req.uri().query().map(str::to_string);
+            return match callback(query).await {
+                Ok(response) => (
+                    response.status,
+                    [(axum::http::header::CONTENT_TYPE, response.content_type)],
+                    response.body,
+                )
+                    .into_response(),
+                Err(e) => {
+                    tracing::error!("System route {path} handler error: {e}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({
+                            "error": "Handler error",
+                            "message": format!("{}", e)
+                        })
+                        .to_string(),
+                    )
+                        .into_response()
+                }
+            };
+        }
+    }
+    tracing::info!("[fallback handler] called");
+    (StatusCode::NOT_FOUND, "Route not found").into_response()
+}
+
 /// Engine route handler for /engine/* routes
 ///
 /// This handler looks up registered callbacks in the engine routes registry
@@ -712,6 +747,82 @@ async fn engine_route_handler(
 mod tests {
     use super::*;
     use tokio::time::Duration;
+
+    #[tokio::test]
+    async fn test_system_route_registry_dispatch() {
+        use crate::runtime::Runtime;
+        use crate::system_routes::{SystemRouteCallback, SystemRouteResponse};
+
+        temp_env::async_with_vars(
+            [(
+                crate::config::environment_names::runtime::system::DYN_SYSTEM_PORT,
+                Some("0"),
+            )],
+            async {
+                let rt = Runtime::from_current().unwrap();
+                let drt = crate::DistributedRuntime::new(
+                    rt,
+                    crate::distributed::DistributedConfig::process_local(),
+                )
+                .await
+                .unwrap();
+                let system_info = drt
+                    .system_status_server_info()
+                    .expect("System status server should be started by DRT");
+                let addr = system_info.socket_addr;
+
+                let callback: SystemRouteCallback = Arc::new(|query| {
+                    Box::pin(async move {
+                        Ok(SystemRouteResponse::json(
+                            StatusCode::OK,
+                            json!({"echo": query}),
+                        ))
+                    })
+                });
+                drt.system_routes().register("/v1/loads", callback);
+
+                let client = reqwest::Client::new();
+
+                let response = client
+                    .get(format!("http://{addr}/v1/loads?include=core"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    response.headers().get("content-type").unwrap(),
+                    "application/json"
+                );
+                let body = response.text().await.unwrap();
+                assert_eq!(body, json!({"echo": "include=core"}).to_string());
+
+                let response = client
+                    .get(format!("http://{addr}/v1/loads"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    response.text().await.unwrap(),
+                    json!({"echo": null}).to_string()
+                );
+
+                let response = client
+                    .post(format!("http://{addr}/v1/loads"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 404);
+                let response = client
+                    .get(format!("http://{addr}/v1/other"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 404);
+            },
+        )
+        .await;
+    }
 
     // This is a basic test to verify the HTTP server is working before testing other more complicated tests
     #[tokio::test]

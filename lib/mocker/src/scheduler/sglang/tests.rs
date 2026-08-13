@@ -2548,3 +2548,93 @@ fn admission_matches_full_prompt_beyond_chunk_size() {
     assert_eq!(signals[0].cached_tokens, Some(16));
     assert!(signals[1..].iter().all(|s| s.cached_tokens.is_none()));
 }
+
+mod loads_metrics {
+    use super::*;
+    use crate::common::protocols::WorkerType;
+
+    fn loads_args(worker_type: WorkerType) -> MockEngineArgs {
+        MockEngineArgs::builder()
+            .engine_type(EngineType::Sglang)
+            .num_gpu_blocks(64)
+            .block_size(4)
+            .max_num_seqs(Some(1))
+            .worker_type(worker_type)
+            .speedup_ratio(1.0)
+            .sglang(Some(SglangArgs {
+                page_size: Some(4),
+                chunked_prefill_size: Some(16),
+                ..Default::default()
+            }))
+            .build()
+            .unwrap()
+    }
+
+    fn execute(core: &mut SglangCore, now_ms: f64) -> crate::scheduler::EnginePassResult {
+        let mut collector = crate::replay::TraceCollector::default();
+        core.execute_pass(&mut collector, now_ms)
+    }
+
+    #[test]
+    fn waiting_requests_contribute_uncached_and_total_tokens() {
+        let mut core = SglangCore::new(loads_args(WorkerType::Aggregated));
+        core.receive(direct_request(vec![1; 8], 4));
+        let first = execute(&mut core, 0.0);
+        assert_eq!(core.mocker_metrics().running_requests, 1);
+
+        core.receive(direct_request(vec![2; 12], 4));
+        let metrics = core.mocker_metrics();
+        assert_eq!(metrics.waiting_requests, 1);
+        assert_eq!(metrics.num_waiting_uncached_tokens, 12);
+        assert_eq!(metrics.num_total_tokens, metrics.num_used_tokens + 12);
+        assert!(metrics.num_used_tokens > 0);
+        assert!(metrics.num_used_tokens <= 64 * 4);
+
+        let mut now = first.end_ms;
+        loop {
+            let pass = execute(&mut core, now);
+            now = pass.end_ms;
+            if core.mocker_metrics().waiting_requests == 0 {
+                break;
+            }
+        }
+        let metrics = core.mocker_metrics();
+        assert_eq!(metrics.num_waiting_uncached_tokens, 0);
+        assert_eq!(metrics.num_total_tokens, metrics.num_used_tokens);
+    }
+
+    #[test]
+    fn decode_worker_reports_no_uncached_waiting_tokens() {
+        let mut core = SglangCore::new(loads_args(WorkerType::Decode));
+        core.receive(direct_request(vec![1; 8], 2));
+        let metrics = core.mocker_metrics();
+        assert_eq!(metrics.waiting_requests, 1);
+        assert_eq!(metrics.num_waiting_uncached_tokens, 0);
+        assert_eq!(metrics.num_total_tokens, metrics.num_used_tokens + 8);
+    }
+
+    #[test]
+    fn gen_throughput_reflects_emitted_tokens_and_idles_at_zero() {
+        let mut core = SglangCore::new(loads_args(WorkerType::Aggregated));
+        assert_eq!(core.mocker_metrics().gen_throughput, 0.0);
+
+        core.receive(direct_request(vec![1; 8], 4));
+        let mut now = 0.0;
+        let mut saw_throughput = false;
+        for _ in 0..8 {
+            let pass = execute(&mut core, now);
+            now = pass.end_ms;
+            let throughput = pass.mocker_metrics.gen_throughput;
+            if !pass.output_signals.is_empty() {
+                assert!(throughput > 0.0, "emitting passes report throughput");
+                saw_throughput = true;
+            }
+            if core.is_empty() {
+                break;
+            }
+        }
+        assert!(saw_throughput);
+        let idle = execute(&mut core, now);
+        assert_eq!(idle.mocker_metrics.gen_throughput, 0.0);
+    }
+}
