@@ -663,11 +663,11 @@ impl SglangCore {
         // Build FPM snapshot now that all state has settled.
         let sglang_cache_hit_tokens = prefill_fpm
             .iter()
-            .map(|item| item.prefix_tokens as u64)
+            .map(|item| item.cache_hit_tokens as u64)
             .sum::<u64>();
         let sglang_cache_total_tokens = prefill_fpm
             .iter()
-            .map(|item| (item.prefix_tokens + item.tokens_computed) as u64)
+            .map(|item| (item.cache_hit_tokens + item.tokens_computed) as u64)
             .sum::<u64>();
         let queued_prefills = self
             .waiting

@@ -806,6 +806,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<LLMEngineOutput>, Error>
             arrival_timestamp_ms: request.request_timestamp_ms,
             ..Default::default()
         };
+        let prompt_token_count = direct_request.tokens.len() as u32;
 
         let (request_tx, mut request_rx) = mpsc::unbounded_channel::<OutputSignal>();
         self.active_requests.insert(request_uuid, request_tx);
@@ -961,6 +962,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<LLMEngineOutput>, Error>
         // Spawn a task to handle the complex async logic
         let response_task = async move {
             let mut token_count = 0;
+            let mut cached_tokens: Option<u64> = None;
             let mut source_completion_rx = source_completion_rx;
             let mut source_handoff_complete = source_completion_rx.is_none();
             let mut destination_error_rx = destination_error_rx;
@@ -1025,6 +1027,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<LLMEngineOutput>, Error>
                             break;
                         }
 
+                        cached_tokens = cached_tokens.or(signal.cached_tokens);
+
                         // Generate a token (with thinking boundaries if configured)
                         let token_id = if has_planned_output_tokens {
                             signal.token_id.unwrap_or_else(generate_random_token)
@@ -1088,7 +1092,25 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<LLMEngineOutput>, Error>
                                 }
                             }
 
-                            if stream_tx.send(LLMEngineOutput::length()).is_err() {
+                            let terminal = LLMEngineOutput {
+                                completion_usage: Some(dynamo_protocols::types::CompletionUsage {
+                                    prompt_tokens: prompt_token_count,
+                                    completion_tokens: token_count as u32,
+                                    total_tokens: prompt_token_count
+                                        .saturating_add(token_count as u32),
+                                    prompt_tokens_details: cached_tokens.map(|cached| {
+                                        dynamo_protocols::types::PromptTokensDetails {
+                                            audio_tokens: None,
+                                            cached_tokens: Some(
+                                                u32::try_from(cached).unwrap_or(u32::MAX),
+                                            ),
+                                        }
+                                    }),
+                                    completion_tokens_details: None,
+                                }),
+                                ..LLMEngineOutput::length()
+                            };
+                            if stream_tx.send(terminal).is_err() {
                                 tracing::error!("Output stream receiver closed.");
                                 break;
                             }
@@ -1264,6 +1286,7 @@ mod tests {
                 token_id: None,
                 completed: true,
                 rejected: false,
+                cached_tokens: None,
                 handoff_delay_ms: Some(100.0),
             })
             .unwrap();

@@ -222,8 +222,8 @@ The Dynamo HTTP Frontend (`python -m dynamo.frontend`) exposes `dynamo_frontend_
 - `dynamo_frontend_inflight_requests`: Inflight requests (gauge). **Deprecated** — kept for backward compatibility; prefer `dynamo_frontend_active_requests`, which has identical semantics with a clearer name.
 - `dynamo_frontend_queued_requests`: Number of requests in HTTP processing queue (gauge). **Deprecated** — kept for backward compatibility; the "waiting for first token" window is now the sum of `dynamo_frontend_stage_requests` across the `preprocess`, `route`, and `dispatch` stages.
 - `dynamo_frontend_disconnected_clients`: Number of disconnected clients (gauge)
-- `dynamo_frontend_input_sequence_tokens`: Input sequence length (histogram)
-- `dynamo_frontend_cached_tokens`: Number of cached tokens (prefix cache hits) per request (histogram)
+- `dynamo_frontend_input_sequence_tokens`: Input sequence length (histogram). Observed once per request at end of stream from the terminal usage chunk, so its per-bucket sums stay time-paired with `dynamo_frontend_cached_tokens`. Requests that abort before stream end are not counted.
+- `dynamo_frontend_cached_tokens`: Number of cached tokens (prefix cache hits) per request (histogram). Observed once per request at end of stream, at the same point as `dynamo_frontend_input_sequence_tokens`, so `cached_tokens_sum <= input_sequence_tokens_sum` holds for any time bucket.
 - `dynamo_frontend_inter_token_latency_seconds`: Inter-token latency (histogram)
 - `dynamo_frontend_output_sequence_tokens`: Output sequence length (histogram)
 - `dynamo_frontend_output_tokens_total`: Total number of output tokens generated (counter)

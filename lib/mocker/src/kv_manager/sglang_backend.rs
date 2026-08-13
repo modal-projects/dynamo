@@ -106,6 +106,24 @@ impl SglangKvManager {
         &mut self.cache
     }
 
+    /// Borrow the radix-cached prefix of `token_ids` for an incoming
+    /// request: match the full sequence and lock the matched path without
+    /// allocating new slots. Returns the matched length, the borrowed token
+    /// slots, and the deepest matched node. `None` on a miss.
+    pub fn borrow_cached_prefix(
+        &mut self,
+        token_ids: &[u64],
+    ) -> Option<(usize, Vec<usize>, NodeId)> {
+        let (prefix_len, last_node) = self.cache.match_prefix(token_ids);
+        if prefix_len == 0 {
+            return None;
+        }
+        let mut prefix_indices = self.collect_path_indices(last_node);
+        prefix_indices.truncate(prefix_len);
+        self.cache.inc_lock_ref(last_node);
+        Some((prefix_len, prefix_indices, last_node))
+    }
+
     /// Try to allocate KV cache for a new request.
     /// Returns `None` if the pool doesn't have enough token slots (OOM).
     pub fn allocate_for_request(&mut self, token_ids: &[u64]) -> Option<AllocResult> {

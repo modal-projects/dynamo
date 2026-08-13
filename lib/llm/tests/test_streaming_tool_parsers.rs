@@ -1968,6 +1968,7 @@ mod tests {
                         output_tokens,
                         chunk_tokens,
                         cached_tokens: None,
+                        end_of_stream: false,
                         prefill_worker_id: None,
                         prefill_dp_rank: None,
                         prefill_worker_type: None,

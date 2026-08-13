@@ -13,6 +13,7 @@ pub(super) struct PrefillFpmItem {
     pub(super) prompt_len: usize,
     pub(super) tokens_computed: usize,
     pub(super) prefix_tokens: usize,
+    pub(super) cache_hit_tokens: usize,
 }
 
 #[derive(Default)]
@@ -70,8 +71,55 @@ pub(super) fn get_new_batch_prefill(
     while can_run.len() < available_running_slots
         && let Some(mut req) = waiting.pop_front()
     {
+        // Match the full sequence once at admission, like sglang's radix
+        // lookup on arrival, so only the unmatched suffix is chunked.
+        let first_admission = req.materialized_tokens == 0;
+        if first_admission {
+            if let Some((matched, indices, node)) =
+                kv_manager.borrow_cached_prefix(&req.sequence_tokens())
+            {
+                req.materialized_tokens = matched;
+                req.cached_tokens = matched;
+                req.kv_indices = indices;
+                req.last_node = Some(node);
+                req.allocated_tokens = matched;
+                req.debug_assert_invariants(config.block_size);
+            }
+            req.unreported_cache_hit = Some(req.materialized_tokens);
+        }
+        let cache_hit_tokens = if first_admission {
+            req.materialized_tokens
+        } else {
+            0
+        };
+
         let extend_input = req.extend_input_len();
         if extend_input == 0 {
+            if req.materialized_tokens > 0 {
+                // Fully matched: admit without prefill compute.
+                let output_reserve = req
+                    .remaining_output_tokens()
+                    .min(config.clip_max_new_tokens) as f64;
+                if output_reserve >= rem_total_tokens {
+                    rejected.push_back(req);
+                    break;
+                }
+                rem_total_tokens -= output_reserve;
+                admissions.push(AdmissionEvent {
+                    uuid: req.uuid,
+                    reused_input_tokens: req.materialized_tokens,
+                });
+                prefill_fpm.push(PrefillFpmItem {
+                    prompt_len: req.prompt_len(),
+                    tokens_computed: 0,
+                    prefix_tokens: req.materialized_tokens,
+                    cache_hit_tokens,
+                });
+                total_isl += req.materialized_tokens;
+                total_prefix += req.materialized_tokens;
+                can_run.push(req);
+                continue;
+            }
             rejected.push_back(req);
             break;
         }
@@ -155,6 +203,7 @@ pub(super) fn get_new_batch_prefill(
             prompt_len: req.prompt_len(),
             tokens_computed: chunk_tokens,
             prefix_tokens: alloc.prefix_len,
+            cache_hit_tokens,
         });
 
         total_isl += chunk_end;

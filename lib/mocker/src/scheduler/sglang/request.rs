@@ -21,6 +21,7 @@ pub(super) struct SglangRequest {
     pub(super) materialized_tokens: usize,
     pub(super) cached_tokens: usize,
     pub(super) allocated_tokens: usize,
+    pub(super) unreported_cache_hit: Option<usize>,
 }
 
 impl SglangRequest {
@@ -182,6 +183,7 @@ impl From<DirectRequest> for SglangRequest {
             materialized_tokens: 0,
             cached_tokens: 0,
             allocated_tokens: 0,
+            unreported_cache_hit: None,
         }
     }
 }

@@ -535,6 +535,7 @@ pub struct ResponseMetricCollector {
     itl_count: u64,
     // we track if cached_tokens has been observed to ensure we only increment once per request
     cached_tokens_observed: bool,
+    isl_observed: bool,
     // we track if tokenize latency has been observed to ensure we only increment once per request
     tokenize_latency_observed: bool,
     // latest accumulated detokenize latency and sample count reported by tracker
@@ -1504,6 +1505,7 @@ impl ResponseMetricCollector {
             itl_sum_secs: 0.0,
             itl_count: 0,
             cached_tokens_observed: false,
+            isl_observed: false,
             tokenize_latency_observed: false,
             detokenize_latency_total: Duration::ZERO,
             detokenize_count_total: 0,
@@ -1566,6 +1568,13 @@ impl ResponseMetricCollector {
         {
             self.cached_tokens_observed = true;
             self.cached_tokens.observe(tokens as f64);
+        }
+    }
+
+    pub fn observe_terminal_isl(&mut self, isl: usize) {
+        if !self.isl_observed {
+            self.isl_observed = true;
+            self.input_sequence_length.observe(isl as f64);
         }
     }
 
@@ -1638,10 +1647,6 @@ impl ResponseMetricCollector {
                     .with_label_values(labels)
                     .set(isl as i64);
             }
-
-            // Publish ISL
-            // TODO: publish ISL as soon as the tokenization process completes
-            self.input_sequence_length.observe(isl as f64);
         }
 
         let current_duration = self.start_time.elapsed();
@@ -1813,6 +1818,10 @@ fn observe_llm_metrics(
         && let Some(guard) = http_queue_guard.take()
     {
         drop(guard);
+    }
+
+    if metrics.end_of_stream {
+        response_collector.observe_terminal_isl(metrics.input_tokens);
     }
 
     response_collector.observe_response(metrics.input_tokens, metrics.chunk_tokens);
@@ -2220,10 +2229,13 @@ mod tests {
         let model = "cached-handle-model";
 
         let mut collector = metrics.clone().create_response_collector(model);
-        // First chunk (3 tokens): TTFT + ISL observed once; no ITL yet.
+        // First chunk (3 tokens): TTFT observed once; no ITL yet.
         collector.observe_response(42, 3);
         // Second chunk (4 tokens): ITL observed once per token via the cached handle.
         collector.observe_response(42, 4);
+        // ISL is observed once, from the terminal usage annotation.
+        collector.observe_terminal_isl(42);
+        collector.observe_terminal_isl(42);
 
         let ttft = metrics.time_to_first_token.with_label_values(&[model]);
         assert_eq!(ttft.get_sample_count(), 1, "TTFT observed once");
@@ -2452,6 +2464,75 @@ mod tests {
     }
 
     #[test]
+    fn test_isl_and_cached_tokens_observed_together_at_end_of_stream() {
+        use crate::preprocessor::LLMMetricAnnotation;
+
+        let metrics = Arc::new(Metrics::new());
+        let registry = prometheus::Registry::new();
+        metrics.register(&registry).unwrap();
+
+        let model = "test-model";
+        let mut collector = metrics.clone().create_response_collector(model);
+        let mut http_queue_guard = None;
+
+        let annotation =
+            |chunk_tokens: usize, end_of_stream: bool, cached: Option<usize>| LLMMetricAnnotation {
+                input_tokens: 100,
+                output_tokens: 20,
+                chunk_tokens,
+                cached_tokens: cached,
+                end_of_stream,
+                prefill_worker_id: None,
+                prefill_dp_rank: None,
+                prefill_worker_type: None,
+                decode_worker_id: None,
+                decode_dp_rank: None,
+                decode_worker_type: None,
+                tokenize_latency: None,
+                detokenize_total_latency: None,
+                detokenize_count: None,
+            };
+
+        let isl = metrics.input_sequence_length.with_label_values(&[model]);
+        let cached = metrics.cached_tokens.with_label_values(&[model]);
+
+        // Content chunks: ISL is not observed before the terminal usage
+        // annotation, so it cannot land in an earlier bucket than cached.
+        observe_llm_metrics(
+            &annotation(5, false, None),
+            &mut collector,
+            &mut http_queue_guard,
+        );
+        observe_llm_metrics(
+            &annotation(5, false, None),
+            &mut collector,
+            &mut http_queue_guard,
+        );
+        assert_eq!(isl.get_sample_count(), 0);
+        assert_eq!(cached.get_sample_count(), 0);
+
+        // Terminal usage annotation: ISL and cached_tokens observed together.
+        observe_llm_metrics(
+            &annotation(0, true, Some(80)),
+            &mut collector,
+            &mut http_queue_guard,
+        );
+        assert_eq!(isl.get_sample_count(), 1);
+        assert_eq!(isl.get_sample_sum(), 100.0);
+        assert_eq!(cached.get_sample_count(), 1);
+        assert_eq!(cached.get_sample_sum(), 80.0);
+
+        // A duplicated terminal annotation does not re-observe either metric.
+        observe_llm_metrics(
+            &annotation(0, true, Some(80)),
+            &mut collector,
+            &mut http_queue_guard,
+        );
+        assert_eq!(isl.get_sample_count(), 1);
+        assert_eq!(cached.get_sample_count(), 1);
+    }
+
+    #[test]
     fn test_metrics_annotation_event_handling() {
         use crate::preprocessor::LLMMetricAnnotation;
         use crate::types::Annotated;
@@ -2482,6 +2563,7 @@ mod tests {
             output_tokens: 20,
             chunk_tokens: 5,
             cached_tokens: Some(15),
+            end_of_stream: false,
             prefill_worker_id: None,
             prefill_dp_rank: None,
             prefill_worker_type: None,
@@ -2574,6 +2656,7 @@ mod tests {
             output_tokens: 20,
             chunk_tokens: 5,
             cached_tokens: Some(15),
+            end_of_stream: false,
             prefill_worker_id: Some(11),
             prefill_dp_rank: Some(1),
             prefill_worker_type: Some(WORKER_TYPE_PREFILL.to_string()),
@@ -2649,6 +2732,7 @@ mod tests {
             output_tokens: 2,
             chunk_tokens: 1,
             cached_tokens: Some(1),
+            end_of_stream: false,
             prefill_worker_id: None,
             prefill_dp_rank: None,
             prefill_worker_type: None,
@@ -2697,6 +2781,7 @@ mod tests {
             output_tokens: 20,
             chunk_tokens: 5,
             cached_tokens: Some(15),
+            end_of_stream: false,
             prefill_worker_id: None,
             prefill_dp_rank: None,
             prefill_worker_type: None,

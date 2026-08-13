@@ -1480,6 +1480,7 @@ impl VllmCore {
                 token_id: None,
                 completed: true,
                 rejected: true,
+                cached_tokens: None,
                 handoff_delay_ms: None,
             });
         }
@@ -2022,6 +2023,7 @@ impl VllmCore {
                 token_id: emitted_token_id,
                 completed,
                 rejected: false,
+                cached_tokens: None,
                 handoff_delay_ms,
             };
             if completed {
@@ -2239,6 +2241,7 @@ impl VllmCore {
                     token_id: Some(token_id),
                     completed: is_complete,
                     rejected: false,
+                    cached_tokens: None,
                     handoff_delay_ms: compute_prefill_handoff_delay_ms(
                         self.args.worker_type,
                         is_complete,

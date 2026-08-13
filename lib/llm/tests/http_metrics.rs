@@ -63,6 +63,7 @@ impl
                     output_tokens: (i + 1) as usize,
                     chunk_tokens: 1,
                     cached_tokens: None,
+                    end_of_stream: false,
                     prefill_worker_id: None,
                     prefill_dp_rank: None,
                     prefill_worker_type: None,

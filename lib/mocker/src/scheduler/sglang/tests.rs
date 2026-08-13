@@ -83,6 +83,7 @@ fn make_decoded_request(
         kv_indices: alloc.kv_indices,
         materialized_tokens: prompt_len,
         cached_tokens: 0,
+        unreported_cache_hit: None,
         allocated_tokens: ceil_to_block(prompt_len, config.block_size),
     }];
     let result = simulate_decode_step(&mut running, kv_manager, config, 0.0, false);
@@ -887,6 +888,7 @@ mod scheduling {
                 kv_indices: Vec::new(),
                 materialized_tokens: 0,
                 cached_tokens: 0,
+                unreported_cache_hit: None,
                 allocated_tokens: 0,
             },
             SglangRequest {
@@ -899,6 +901,7 @@ mod scheduling {
                 kv_indices: Vec::new(),
                 materialized_tokens: 0,
                 cached_tokens: 0,
+                unreported_cache_hit: None,
                 allocated_tokens: 0,
             },
         ]);
@@ -934,6 +937,7 @@ mod scheduling {
                 kv_indices: Vec::new(),
                 materialized_tokens: 0,
                 cached_tokens: 0,
+                unreported_cache_hit: None,
                 allocated_tokens: 0,
             });
         }
@@ -948,6 +952,7 @@ mod scheduling {
             kv_indices: Vec::new(),
             materialized_tokens: 0,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 0,
         });
 
@@ -1016,6 +1021,7 @@ mod core_behavior {
             kv_indices: Vec::new(),
             materialized_tokens: 0,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 0,
         }]);
 
@@ -1048,6 +1054,7 @@ mod core_behavior {
             kv_indices: Vec::new(),
             materialized_tokens: 0,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 0,
         }]);
 
@@ -1083,6 +1090,7 @@ mod core_behavior {
                 kv_indices: Vec::new(),
                 materialized_tokens: 0,
                 cached_tokens: 0,
+                unreported_cache_hit: None,
                 allocated_tokens: 0,
             },
             SglangRequest {
@@ -1095,6 +1103,7 @@ mod core_behavior {
                 kv_indices: Vec::new(),
                 materialized_tokens: 0,
                 cached_tokens: 0,
+                unreported_cache_hit: None,
                 allocated_tokens: 0,
             },
         ]);
@@ -1130,6 +1139,7 @@ mod core_behavior {
             kv_indices: alloc.kv_indices,
             materialized_tokens: 6,
             cached_tokens: 4,
+            unreported_cache_hit: None,
             allocated_tokens: 8,
         }];
 
@@ -1176,6 +1186,7 @@ mod core_behavior {
             kv_indices: base_alloc.kv_indices,
             materialized_tokens: 4,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 4,
         }];
 
@@ -1191,6 +1202,7 @@ mod core_behavior {
             kv_indices: fast_alloc.kv_indices,
             materialized_tokens: 4,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 4,
         }];
 
@@ -1242,6 +1254,7 @@ mod core_behavior {
                 kv_indices: first,
                 materialized_tokens: 7,
                 cached_tokens: 4,
+                unreported_cache_hit: None,
                 allocated_tokens: 8,
             },
             SglangRequest {
@@ -1254,6 +1267,7 @@ mod core_behavior {
                 kv_indices: second,
                 materialized_tokens: 5,
                 cached_tokens: 4,
+                unreported_cache_hit: None,
                 allocated_tokens: 8,
             },
         ];
@@ -1287,6 +1301,7 @@ mod core_behavior {
             kv_indices: alloc.kv_indices,
             materialized_tokens: 4,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 4,
         }];
 
@@ -1585,6 +1600,7 @@ mod router_events {
             kv_indices: Vec::new(),
             materialized_tokens: 0,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 0,
         };
         let first_output = expected_request.next_output_token();
@@ -1687,6 +1703,7 @@ mod router_events {
             kv_indices: Vec::new(),
             materialized_tokens: 0,
             cached_tokens: 0,
+            unreported_cache_hit: None,
             allocated_tokens: 0,
         }]);
 
@@ -2055,6 +2072,42 @@ mod forward_pass_metrics {
     }
 
     #[test]
+    fn chunked_prefill_counts_admission_hit_once_per_request() {
+        // block_size 4, chunk 8: a 24-token prompt with an 8-token cache hit
+        // takes two chunks to prefill.
+        let mut core = SglangCore::new(test_args(100, 4, 8));
+        let mut collector = crate::replay::TraceCollector::default();
+
+        // Prime the radix cache with an 8-token prefix.
+        core.receive(direct_request((0..8).collect(), 1));
+        let prime = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(prime.mocker_metrics.sglang_cache_hit_tokens, 0);
+        assert_eq!(prime.mocker_metrics.sglang_cache_total_tokens, 8);
+
+        // 24-token prompt: 8-token hit + 16 uncached = two 8-token chunks.
+        core.receive(direct_request((0..24).collect(), 1));
+        let pass1 = core.execute_pass(&mut collector, prime.end_ms);
+        // First chunk: the admission-time hit is counted once.
+        assert_eq!(pass1.mocker_metrics.sglang_cache_hit_tokens, 8);
+        assert_eq!(pass1.mocker_metrics.sglang_cache_total_tokens, 16);
+
+        let pass2 = core.execute_pass(&mut collector, pass1.end_ms);
+        // Continuation chunk: previously computed tokens are not re-counted
+        // as cache hits; the pass reports pure compute.
+        assert_eq!(pass2.mocker_metrics.sglang_cache_hit_tokens, 0);
+        assert_eq!(pass2.mocker_metrics.sglang_cache_total_tokens, 8);
+
+        // Across passes the sums reconcile with the per-request response
+        // accounting: cached_tokens = 8, prompt_tokens = 24.
+        let total_hit = pass1.mocker_metrics.sglang_cache_hit_tokens
+            + pass2.mocker_metrics.sglang_cache_hit_tokens;
+        let total_tokens = pass1.mocker_metrics.sglang_cache_total_tokens
+            + pass2.mocker_metrics.sglang_cache_total_tokens;
+        assert_eq!(total_hit, 8);
+        assert_eq!(total_tokens, 24);
+    }
+
+    #[test]
     fn test_fpm_empty_pass_is_zeroed() {
         let mut core = SglangCore::new(fpm_args());
 
@@ -2385,4 +2438,113 @@ mod forward_pass_metrics {
         assert!(fpm.sum_prefill_tokens > 0);
         assert!(fpm.wall_time_secs > 0.0);
     }
+}
+
+#[test]
+fn first_output_signal_reports_admission_cached_tokens() {
+    // block_size 4 with an 8-token prompt: a repeat request page-aligns to a
+    // full 8-token radix-cache hit at admission.
+    let mut core = SglangCore::new(test_args(100, 4, 8));
+    let mut collector = crate::replay::TraceCollector::default();
+
+    fn run_to_completion(
+        core: &mut SglangCore,
+        collector: &mut crate::replay::TraceCollector,
+        uuid: Uuid,
+    ) -> Vec<OutputSignal> {
+        let mut now = 0.0;
+        let mut signals = Vec::new();
+        for _ in 0..32 {
+            let result = core.execute_pass(collector, now);
+            now = result.end_ms;
+            signals.extend(
+                result
+                    .output_signals
+                    .iter()
+                    .filter(|signal| signal.uuid == uuid)
+                    .cloned(),
+            );
+            if signals.last().is_some_and(|signal| signal.completed) {
+                return signals;
+            }
+        }
+        panic!("request {uuid} did not complete within 32 passes");
+    }
+
+    // Cache miss: the first signal reports an explicit 0, later signals None.
+    let first_uuid = Uuid::from_u128(9_001);
+    core.receive(DirectRequest {
+        uuid: Some(first_uuid),
+        ..direct_request((0..8).collect(), 2)
+    });
+    let signals = run_to_completion(&mut core, &mut collector, first_uuid);
+    assert_eq!(signals.len(), 2);
+    assert_eq!(signals[0].cached_tokens, Some(0));
+    assert_eq!(signals[1].cached_tokens, None);
+
+    // Identical prompt: admission matches the full 8-token prefix in the
+    // radix cache, reported on the first signal only.
+    let second_uuid = Uuid::from_u128(9_002);
+    core.receive(DirectRequest {
+        uuid: Some(second_uuid),
+        ..direct_request((0..8).collect(), 2)
+    });
+    let signals = run_to_completion(&mut core, &mut collector, second_uuid);
+    assert_eq!(signals.len(), 2);
+    assert_eq!(signals[0].cached_tokens, Some(8));
+    assert_eq!(signals[1].cached_tokens, None);
+}
+
+#[test]
+fn admission_matches_full_prompt_beyond_chunk_size() {
+    // block_size 4, chunked_prefill_size 8, prompt 16: without full-sequence
+    // matching the repeat's reported cache hit would cap at the first chunk.
+    let mut core = SglangCore::new(test_args(100, 4, 8));
+    let mut collector = crate::replay::TraceCollector::default();
+
+    fn run_to_completion(
+        core: &mut SglangCore,
+        collector: &mut crate::replay::TraceCollector,
+        uuid: Uuid,
+    ) -> Vec<OutputSignal> {
+        let mut now = 0.0;
+        let mut signals = Vec::new();
+        for _ in 0..32 {
+            let result = core.execute_pass(collector, now);
+            now = result.end_ms;
+            signals.extend(
+                result
+                    .output_signals
+                    .iter()
+                    .filter(|signal| signal.uuid == uuid)
+                    .cloned(),
+            );
+            if signals.last().is_some_and(|signal| signal.completed) {
+                return signals;
+            }
+        }
+        panic!("request {uuid} did not complete within 32 passes");
+    }
+
+    // Prime the radix cache with a completed 16-token request.
+    core.receive(direct_request((0..16).collect(), 2));
+    let mut now = 0.0;
+    loop {
+        let result = core.execute_pass(&mut collector, now);
+        now = result.end_ms;
+        if result.completed_requests > 0 {
+            break;
+        }
+    }
+
+    // The repeat matches all 16 tokens (page-aligned) even though the chunk
+    // size is 8, and is admitted without consuming prefill chunks.
+    let uuid = Uuid::from_u128(9_010);
+    core.receive(DirectRequest {
+        uuid: Some(uuid),
+        ..direct_request((0..16).collect(), 2)
+    });
+    let signals = run_to_completion(&mut core, &mut collector, uuid);
+    assert_eq!(signals[0].cached_tokens, Some(16));
+    assert!(signals[1..].iter().all(|s| s.cached_tokens.is_none()));
 }

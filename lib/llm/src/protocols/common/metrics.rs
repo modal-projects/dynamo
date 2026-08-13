@@ -13,6 +13,8 @@ pub struct LLMMetricAnnotation {
     pub output_tokens: usize,
     pub chunk_tokens: usize,
     pub cached_tokens: Option<usize>,
+    #[serde(default)]
+    pub end_of_stream: bool,
     /// Prefill worker ID (for TTFT attribution in disaggregated mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_worker_id: Option<u64>,

@@ -296,11 +296,13 @@ pub(super) fn simulate_decode_step_with_sampler(
             req.debug_assert_invariants(config.block_size);
 
             let is_complete = req.output_len() >= req.max_output_tokens;
+            let cached_tokens = req.unreported_cache_hit.take().map(|hit| hit as u64);
             output_signals.push(OutputSignal {
                 uuid: req.uuid,
                 token_id: Some(token_id),
                 completed: is_complete,
                 rejected: false,
+                cached_tokens,
                 handoff_delay_ms: compute_prefill_handoff_delay_ms(
                     config.worker_type,
                     is_complete,
