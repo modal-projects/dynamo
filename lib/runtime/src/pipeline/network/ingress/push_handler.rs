@@ -296,7 +296,7 @@ impl<Req: PipelineIO + Sync, Resp: PipelineIO> Ingress<Req, Resp> {
 /// request the engine consumes, plus the bits of the on-wire control
 /// message the shared handler needs after parsing (the response-stream
 /// connection info and the frontend send timestamp).
-struct ParsedRequest<Req> {
+pub(crate) struct ParsedRequest<Req> {
     request: Req,
     response_connection_info: ConnectionInfo,
     frontend_send_ts_ns: Option<u64>,
@@ -310,7 +310,7 @@ struct ParsedRequest<Req> {
 /// open, `segment.generate`, prologue, pump — lives in
 /// [`Ingress::handle_payload_shared`] below.
 #[async_trait]
-trait IngressDispatch: Send + Sync {
+pub(crate) trait IngressDispatch: Send + Sync {
     type Request: PipelineIO;
 
     async fn parse_and_build_request(
@@ -525,6 +525,64 @@ where
     where
         Self: IngressDispatch<Request = Req>,
     {
+        let (parsed, _inflight_guard, start_time) =
+            self.parse_incoming(payload, request_id).await?;
+        let response_connection_info = parsed.response_connection_info.clone();
+
+        // todo - eventually have a handler class which will returned an abstracted object, but for now,
+        // we only support tcp here, so we can just unwrap the connection info
+        tracing::trace!("creating tcp response stream");
+        let publisher = tcp::client::TcpClient::create_response_stream(
+            parsed.request.context(),
+            response_connection_info,
+            self.metrics().map(|m| m.cancellation_total.clone()),
+        )
+        .await
+        .map_err(|e| {
+            if let Some(m) = self.metrics() {
+                m.error_counter
+                    .with_label_values(&[work_handler::error_types::RESPONSE_STREAM])
+                    .inc();
+            }
+            PipelineError::Generic(format!("Failed to create response stream: {e}"))
+        })?;
+
+        self.generate_and_pump(parsed, publisher, start_time).await
+    }
+
+    /// Handle a request whose response stream is published through a
+    /// caller-provided channel-backed [`StreamSender`] instead of a dialed
+    /// TCP connection (used by the HTTP request plane, where the response
+    /// frames stream back over the HTTP response body).
+    pub(crate) async fn handle_payload_with_publisher(
+        &self,
+        payload: Bytes,
+        request_id: Option<String>,
+        publisher: StreamSender,
+    ) -> Result<(), PipelineError>
+    where
+        Self: IngressDispatch<Request = Req>,
+    {
+        let (parsed, _inflight_guard, start_time) =
+            self.parse_incoming(payload, request_id).await?;
+        self.generate_and_pump(parsed, publisher, start_time).await
+    }
+
+    async fn parse_incoming(
+        &self,
+        payload: Bytes,
+        request_id: Option<String>,
+    ) -> Result<
+        (
+            ParsedRequest<Req>,
+            Option<RequestMetricsGuard>,
+            std::time::Instant,
+        ),
+        PipelineError,
+    >
+    where
+        Self: IngressDispatch<Request = Req>,
+    {
         let t2_wallclock_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -532,7 +590,7 @@ where
         let start_time = std::time::Instant::now();
 
         // Increment inflight and ensure it's decremented on all exits via RAII guard
-        let _inflight_guard = self.metrics().map(|m| {
+        let inflight_guard = self.metrics().map(|m| {
             m.request_counter.inc();
             m.inflight_requests.inc();
             m.request_bytes.inc_by(payload.len() as u64);
@@ -547,36 +605,31 @@ where
             }
         });
 
-        let ParsedRequest {
-            request,
-            response_connection_info,
-            frontend_send_ts_ns,
-            payload_codec,
-        } = self.parse_and_build_request(payload).await?;
+        let parsed = self.parse_and_build_request(payload).await?;
 
         // Compute network transit time (T2 - T1) using cross-process wall-clock timestamps
-        if let Some(t1_ns) = frontend_send_ts_ns {
+        if let Some(t1_ns) = parsed.frontend_send_ts_ns {
             let transit_ns = t2_wallclock_ns.saturating_sub(t1_ns);
             WORK_HANDLER_NETWORK_TRANSIT_SECONDS.observe(transit_ns as f64 / 1_000_000_000.0);
         }
 
-        // todo - eventually have a handler class which will returned an abstracted object, but for now,
-        // we only support tcp here, so we can just unwrap the connection info
-        tracing::trace!("creating tcp response stream");
-        let mut publisher = tcp::client::TcpClient::create_response_stream(
-            request.context(),
-            response_connection_info,
-            self.metrics().map(|m| m.cancellation_total.clone()),
-        )
-        .await
-        .map_err(|e| {
-            if let Some(m) = self.metrics() {
-                m.error_counter
-                    .with_label_values(&[work_handler::error_types::RESPONSE_STREAM])
-                    .inc();
-            }
-            PipelineError::Generic(format!("Failed to create response stream: {e}"))
-        })?;
+        Ok((parsed, inflight_guard, start_time))
+    }
+
+    async fn generate_and_pump(
+        &self,
+        parsed: ParsedRequest<Req>,
+        mut publisher: StreamSender,
+        start_time: std::time::Instant,
+    ) -> Result<(), PipelineError>
+    where
+        Self: IngressDispatch<Request = Req>,
+    {
+        let ParsedRequest {
+            request,
+            payload_codec,
+            ..
+        } = parsed;
 
         tracing::trace!("calling generate");
         let stream = self
@@ -627,10 +680,6 @@ where
         self.pump_response_stream(stream, &publisher, payload_codec)
             .await;
 
-        // Ensure the metrics guard is not dropped until the end of the function.
-        // Drop fires "request completed" log via RAII.
-        drop(_inflight_guard);
-
         Ok(())
     }
 }
@@ -664,8 +713,20 @@ where
     ) -> Result<(), PipelineError> {
         self.handle_payload_shared(payload, request_id).await
     }
+
+    async fn handle_payload_with_publisher(
+        &self,
+        payload: Bytes,
+        request_id: Option<String>,
+        publisher: StreamSender,
+    ) -> Result<(), PipelineError> {
+        Ingress::handle_payload_with_publisher(self, payload, request_id, publisher).await
+    }
 }
 
+// Note: no `handle_payload_with_publisher` override for the bidirectional
+// (`ManyIn`) shape — its request stream is inherently a dial-back TCP
+// connection, which the HTTP request plane does not support.
 #[async_trait]
 impl<T, U> PushWorkHandler for Ingress<ManyIn<T>, ManyOut<U>>
 where

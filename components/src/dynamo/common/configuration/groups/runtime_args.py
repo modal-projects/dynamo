@@ -107,7 +107,7 @@ class DynamoRuntimeArgGroup(ArgGroup):
             env_var="DYN_DISCOVERY_BACKEND",
             default="etcd",
             help="Discovery backend: kubernetes (K8s API), etcd (distributed KV), file (local filesystem), mem (in-memory). Etcd uses the ETCD_* env vars (e.g. ETCD_ENDPOINTS) for connection details. File uses root dir from env var DYN_FILE_KV or defaults to $TMPDIR/dynamo_store_kv.",
-            choices=["kubernetes", "etcd", "file", "mem"],
+            choices=["kubernetes", "etcd", "file", "mem", "modal"],
         )
         add_argument(
             g,
@@ -115,7 +115,7 @@ class DynamoRuntimeArgGroup(ArgGroup):
             env_var="DYN_REQUEST_PLANE",
             default="tcp",
             help="Determines how requests are distributed from routers to workers. 'tcp' is fastest.",
-            choices=["tcp", "nats"],
+            choices=["tcp", "nats", "http"],
         )
         add_argument(
             g,

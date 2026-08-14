@@ -19,6 +19,9 @@ pub use kv_store::KVStoreDiscovery;
 mod kube;
 pub use kube::{KubeDiscoveryClient, hash_pod_name};
 
+mod modal;
+pub use modal::{ModalDiscovery, modal_instance_id};
+
 pub mod utils;
 use crate::component::{DeviceType, TransportType};
 pub use utils::watch_and_extract_field;

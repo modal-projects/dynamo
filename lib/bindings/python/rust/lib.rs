@@ -882,6 +882,7 @@ impl DistributedRuntime {
         }
         let discovery_backend_config = match discovery_backend.as_str() {
             "kubernetes" => DiscoveryBackend::Kubernetes,
+            "modal" => DiscoveryBackend::ModalHttp,
             other => {
                 let selector: kv::Selector = other.parse().map_err(to_pyerr)?;
                 DiscoveryBackend::KvStore(selector)

@@ -183,6 +183,11 @@ impl DistributedRuntime {
                     None,
                 )
             }
+            DiscoveryBackend::ModalHttp => {
+                tracing::info!("Initializing Modal container-registry discovery backend");
+                let client = crate::discovery::ModalDiscovery::from_env(runtime.primary_token())?;
+                (Arc::new(client) as Arc<dyn Discovery>, None)
+            }
         };
 
         let component_registry = component::Registry::new();
@@ -619,6 +624,9 @@ pub enum DiscoveryBackend {
     Kubernetes,
     /// Use a KV store (etcd, file, or memory) for service discovery
     KvStore(kv::Selector),
+    /// Use a Modal container registry service for discovery; worker addresses
+    /// come from Modal's container list rather than self-registration
+    ModalHttp,
 }
 
 impl DiscoveryBackend {
@@ -687,11 +695,15 @@ impl DistributedConfig {
                 tracing::info!("Using Kubernetes discovery backend");
                 DiscoveryBackend::Kubernetes
             }
+            "modal" => {
+                tracing::info!("Using Modal container-registry discovery backend");
+                DiscoveryBackend::ModalHttp
+            }
             other => {
                 let selector: kv::Selector = other.parse().unwrap_or_else(|_| {
                     panic!(
                         "Unknown DYN_DISCOVERY_BACKEND value: '{other}'. \
-                         Valid options: kubernetes, etcd, file, mem"
+                         Valid options: kubernetes, etcd, file, mem, modal"
                     )
                 });
                 DiscoveryBackend::KvStore(selector)
@@ -783,6 +795,10 @@ pub enum RequestPlaneMode {
     /// Use raw TCP for request plane with msgpack support
     #[default]
     Tcp,
+    /// Use HTTP for request plane; responses stream back over the HTTP response
+    /// body instead of a dialed-back TCP connection. Instance addresses are
+    /// interpreted as `modal-flash-upstream` pinning targets.
+    Http,
 }
 
 impl fmt::Display for RequestPlaneMode {
@@ -790,6 +806,7 @@ impl fmt::Display for RequestPlaneMode {
         match self {
             Self::Nats => write!(f, "nats"),
             Self::Tcp => write!(f, "tcp"),
+            Self::Http => write!(f, "http"),
         }
     }
 }
@@ -801,8 +818,9 @@ impl std::str::FromStr for RequestPlaneMode {
         match s.to_lowercase().as_str() {
             "nats" => Ok(Self::Nats),
             "tcp" => Ok(Self::Tcp),
+            "http" => Ok(Self::Http),
             _ => Err(anyhow::anyhow!(
-                "Invalid request plane mode: '{}'. Valid options are: 'nats', 'tcp'",
+                "Invalid request plane mode: '{}'. Valid options are: 'nats', 'tcp', 'http'",
                 s
             )),
         }

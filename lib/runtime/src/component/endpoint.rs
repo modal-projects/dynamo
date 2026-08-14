@@ -308,6 +308,11 @@ fn build_transport_type_inner(
             endpoint_id,
             connection_id,
         ))),
+        RequestPlaneMode::Http => {
+            // The registry service supplies the routable host:port from
+            // Modal's container list; the worker has nothing to advertise.
+            Ok(TransportType::Tcp(String::new()))
+        }
     }
 }
 
@@ -332,6 +337,7 @@ pub async fn build_transport_type(
             .filter(|&p| p != 0)
             .is_some(),
         RequestPlaneMode::Nats => true, // NATS doesn't need port init
+        RequestPlaneMode::Http => true, // no address to construct
     };
 
     if !has_fixed_port {

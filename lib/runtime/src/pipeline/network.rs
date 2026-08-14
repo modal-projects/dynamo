@@ -359,6 +359,16 @@ pub struct StreamSender {
 }
 
 impl StreamSender {
+    /// A sender backed by a caller-owned channel, for response transports
+    /// that frame the messages onto something other than a dialed TCP socket
+    /// (e.g. an HTTP response body).
+    pub(crate) fn channel_backed(tx: tokio::sync::mpsc::Sender<TwoPartMessage>) -> Self {
+        Self {
+            tx,
+            prologue: Some(ResponseStreamPrologue { error: None }),
+        }
+    }
+
     pub async fn send(&self, data: Bytes) -> Result<()> {
         Ok(self.tx.send(TwoPartMessage::from_data(data)).await?)
     }
@@ -672,6 +682,21 @@ pub trait PushWorkHandler: Send + Sync {
         payload: Bytes,
         request_id: Option<String>,
     ) -> Result<(), PipelineError>;
+
+    /// Handle a request whose response stream is published through a
+    /// caller-provided channel-backed [`StreamSender`] instead of a dialed
+    /// TCP connection (used by the HTTP request plane, where response frames
+    /// stream back over the HTTP response body).
+    async fn handle_payload_with_publisher(
+        &self,
+        _payload: Bytes,
+        _request_id: Option<String>,
+        _publisher: StreamSender,
+    ) -> Result<(), PipelineError> {
+        Err(PipelineError::Generic(
+            "this handler does not support caller-provided response publishers".to_string(),
+        ))
+    }
 
     /// Add metrics to the handler
     fn add_metrics(

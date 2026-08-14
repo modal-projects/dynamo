@@ -174,9 +174,9 @@ impl TryFrom<ConnectionInfo> for TcpStreamConnectionInfo {
 ///
 /// This is a transport specific message as part of forming/completing a CallHome TcpStream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CallHomeHandshake {
-    subject: String,
-    stream_type: StreamType,
+pub(crate) struct CallHomeHandshake {
+    pub subject: String,
+    pub stream_type: StreamType,
 }
 
 #[cfg(test)]

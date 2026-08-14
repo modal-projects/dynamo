@@ -46,6 +46,12 @@ static GLOBAL_TCP_SERVER: tokio::sync::OnceCell<Arc<SharedTcpServer>> =
 static GLOBAL_TCP_SERVER_TOKEN: std::sync::LazyLock<CancellationToken> =
     std::sync::LazyLock::new(CancellationToken::new);
 
+static GLOBAL_HTTP_SERVER: tokio::sync::OnceCell<Arc<super::ingress::http_server::HttpRpcServer>> =
+    tokio::sync::OnceCell::const_new();
+
+static GLOBAL_HTTP_SERVER_TOKEN: std::sync::LazyLock<CancellationToken> =
+    std::sync::LazyLock::new(CancellationToken::new);
+
 /// Get the actual TCP RPC port that the server is listening on.
 pub fn get_actual_tcp_rpc_port() -> anyhow::Result<u16> {
     ACTUAL_TCP_RPC_PORT.get().copied().ok_or_else(|| {
@@ -186,6 +192,12 @@ impl NetworkManager {
                     "Initializing NetworkManager with NATS request plane"
                 );
             }
+            RequestPlaneMode::Http => {
+                tracing::info!(
+                    %mode,
+                    "Initializing NetworkManager with HTTP request plane"
+                );
+            }
         }
 
         Self {
@@ -238,6 +250,7 @@ impl NetworkManager {
         match self.mode {
             RequestPlaneMode::Tcp => self.create_tcp_client(),
             RequestPlaneMode::Nats => self.create_nats_client(),
+            RequestPlaneMode::Http => self.create_http_client(),
         }
     }
 
@@ -257,6 +270,7 @@ impl NetworkManager {
         match self.mode {
             RequestPlaneMode::Tcp => self.create_tcp_server().await,
             RequestPlaneMode::Nats => self.create_nats_server().await,
+            RequestPlaneMode::Http => self.create_http_server().await,
         }
     }
 
@@ -298,6 +312,19 @@ impl NetworkManager {
         Ok(server.clone() as Arc<dyn RequestPlaneServer>)
     }
 
+    async fn create_http_server(&self) -> Result<Arc<dyn RequestPlaneServer>> {
+        use super::ingress::http_server::HttpRpcServer;
+
+        let server = GLOBAL_HTTP_SERVER
+            .get_or_try_init(|| async {
+                let server = Arc::new(HttpRpcServer::from_env(GLOBAL_HTTP_SERVER_TOKEN.clone()));
+                server.clone().bind_and_start().await?;
+                Ok::<_, anyhow::Error>(server)
+            })
+            .await?;
+        Ok(server.clone() as Arc<dyn RequestPlaneServer>)
+    }
+
     async fn create_nats_server(&self) -> Result<Arc<dyn RequestPlaneServer>> {
         use super::ingress::nats_server::NatsMultiplexedServer;
 
@@ -327,6 +354,12 @@ impl NetworkManager {
         Ok(Arc::new(TcpRequestClient::with_config(
             self.config.tcp_client_config.clone(),
         )?))
+    }
+
+    fn create_http_client(&self) -> Result<Arc<dyn RequestPlaneClient>> {
+        use super::egress::http_client::HttpRequestClient;
+
+        Ok(Arc::new(HttpRequestClient::from_env()?))
     }
 
     fn create_nats_client(&self) -> Result<Arc<dyn RequestPlaneClient>> {

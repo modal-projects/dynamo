@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod addressed_router;
+pub mod http_client;
 pub mod nats_client;
 pub mod push_router;
 
