@@ -184,6 +184,9 @@ impl TcpStreamServer {
         resolver: R,
     ) -> Result<Arc<Self>, PipelineError> {
         let local_ip = match options.interface {
+            // Literal bind IPs (e.g. "0.0.0.0") skip the interface-name lookup,
+            // which only accepts OS interface names like "eth0"/"lo".
+            Some(interface) if interface.parse::<std::net::IpAddr>().is_ok() => interface,
             Some(interface) => {
                 let interfaces: HashMap<String, std::net::IpAddr> =
                     list_afinet_netifas()?.into_iter().collect();
@@ -404,7 +407,16 @@ impl ResponseService for TcpStreamServer {
     async fn register(&self, options: StreamOptions) -> PendingConnections {
         // oneshot channels to pass back the sender and receiver objects
 
-        let address = format!("{}:{}", self.local_ip, self.local_port);
+        // DYN_TCP_ADVERTISE_ADDR overrides the address advertised to peers in
+        // stream connection info. Needed when this server sits behind a NAT /
+        // TCP relay (e.g. a Modal `modal.forward` tunnel) that maps a public
+        // host:port onto the bound one: bind locally with
+        // DYN_TCP_RESPONSE_STREAM_HOST/PORT (or DYN_TCP_RPC_*), advertise the
+        // relay's public socket here.
+        let address = std::env::var("DYN_TCP_ADVERTISE_ADDR")
+            .ok()
+            .filter(|addr| !addr.is_empty())
+            .unwrap_or_else(|| format!("{}:{}", self.local_ip, self.local_port));
         tracing::debug!("Registering new TcpStream on {address}");
 
         let send_stream = if options.enable_request_stream {
