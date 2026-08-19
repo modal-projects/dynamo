@@ -135,6 +135,10 @@ impl ModalDiscovery {
             registry_url: registry_url.trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
+                // Overall request deadline: a wedged registry that accepts
+                // but never answers must fail the poll so the watch loop
+                // retries, not hang it forever.
+                .timeout(Duration::from_secs(15))
                 .build()
                 .expect("failed to build reqwest client"),
             instance_id,
