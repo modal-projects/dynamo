@@ -659,14 +659,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--discovery-backend",
         type=str,
-        choices=["kubernetes", "etcd", "file", "mem"],
+        choices=["kubernetes", "etcd", "file", "mem", "modal"],
         default=os.environ.get("DYN_DISCOVERY_BACKEND", "etcd"),
         help="Discovery backend: kubernetes (K8s API), etcd (distributed KV), file (local filesystem), mem (in-memory). Etcd uses the ETCD_* env vars (e.g. ETCD_ENDPOINTS) for connection details. File uses root dir from env var DYN_FILE_KV or defaults to $TMPDIR/dynamo_store_kv.",
     )
     parser.add_argument(
         "--request-plane",
         type=str,
-        choices=["nats", "tcp"],
+        choices=["nats", "tcp", "http"],
         default=os.environ.get("DYN_REQUEST_PLANE", "tcp"),
         help="Determines how requests are distributed from routers to workers. 'tcp' is fastest [nats|tcp]",
     )
