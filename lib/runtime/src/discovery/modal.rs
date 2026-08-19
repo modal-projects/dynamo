@@ -95,6 +95,13 @@ pub struct ModalDiscovery {
     instance_id: u64,
     task_id: Option<String>,
     cancel_token: CancellationToken,
+    /// This process's own registrations, unioned into list results. The
+    /// registry prunes registrations whose container is not yet in Modal's
+    /// container list, but discovery semantics (etcd et al.) guarantee a
+    /// process always sees its own writes — and startup ordering depends on
+    /// it (the mocker engine waits for its own endpoint registration before
+    /// starting, which is in turn what makes the container routable).
+    self_registered: std::sync::Arc<tokio::sync::RwLock<HashMap<DiscoveryInstanceId, DiscoveryInstance>>>,
 }
 
 impl ModalDiscovery {
@@ -133,6 +140,7 @@ impl ModalDiscovery {
             instance_id,
             task_id,
             cancel_token,
+            self_registered: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -206,31 +214,92 @@ impl ModalDiscovery {
     }
 
     async fn list_instances(&self, query: &DiscoveryQuery) -> Result<Vec<DiscoveryInstance>> {
-        match query {
+        let mut instances = match query {
             DiscoveryQuery::AllEndpoints
             | DiscoveryQuery::NamespacedEndpoints { .. }
             | DiscoveryQuery::ComponentEndpoints { .. }
             | DiscoveryQuery::Endpoint { .. } => {
                 let registrations: Vec<EndpointRegistration> = self.get("/endpoints").await?;
-                Ok(registrations
+                registrations
                     .iter()
                     .map(Self::endpoint_instance)
-                    .filter(|instance| matches_query(instance, query))
-                    .collect())
+                    .collect::<Vec<_>>()
             }
             DiscoveryQuery::AllModels
             | DiscoveryQuery::NamespacedModels { .. }
             | DiscoveryQuery::ComponentModels { .. }
             | DiscoveryQuery::EndpointModels { .. } => {
                 let registrations: Vec<ModelRegistration> = self.get("/models").await?;
-                Ok(registrations
+                registrations
                     .iter()
                     .map(Self::model_instance)
-                    .filter(|instance| matches_query(instance, query))
-                    .collect())
+                    .collect::<Vec<_>>()
             }
-            DiscoveryQuery::EventChannels(_) => Ok(Vec::new()),
+            DiscoveryQuery::EventChannels(_) => Vec::new(),
+        };
+        // Union in this process's own registrations (registry versions win:
+        // they carry the routable host:port from the container list).
+        let self_registered = self.self_registered.read().await;
+        for (id, instance) in self_registered.iter() {
+            if !instances.iter().any(|existing| existing.id() == *id) {
+                instances.push(instance.clone());
+            }
         }
+        drop(self_registered);
+        Ok(instances
+            .into_iter()
+            .filter(|instance| matches_query(instance, query))
+            .collect())
+    }
+
+    /// Push a registration to the registry service.
+    async fn push_registration(&self, spec: &DiscoverySpec) -> Result<()> {
+        let task_id = self.task_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("{TASK_ID_ENV} not set; cannot register with the Modal registry")
+        });
+        match spec {
+            DiscoverySpec::Endpoint {
+                namespace,
+                component,
+                endpoint,
+                ..
+            } => {
+                self.post(
+                    "/register_endpoint",
+                    &RegisterEndpointBody {
+                        task_id: task_id?,
+                        instance_id: self.instance_id,
+                        namespace,
+                        component,
+                        endpoint,
+                    },
+                )
+                .await?;
+            }
+            DiscoverySpec::Model {
+                namespace,
+                component,
+                endpoint,
+                card_json,
+                model_suffix,
+            } => {
+                self.post(
+                    "/register_model",
+                    &RegisterModelBody {
+                        task_id: task_id?,
+                        instance_id: self.instance_id,
+                        namespace,
+                        component,
+                        endpoint,
+                        card_json,
+                        model_suffix: model_suffix.as_deref(),
+                    },
+                )
+                .await?;
+            }
+            DiscoverySpec::EventChannel { .. } => {}
+        }
+        Ok(())
     }
 }
 
@@ -302,55 +371,16 @@ impl Discovery for ModalDiscovery {
 
     async fn register_internal(&self, spec: DiscoverySpec) -> Result<DiscoveryInstance> {
         let instance = spec.clone().into_instance(self.instance_id);
-        let task_id = self.task_id.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("{TASK_ID_ENV} not set; cannot register with the Modal registry")
-        });
-        match &spec {
-            DiscoverySpec::Endpoint {
-                namespace,
-                component,
-                endpoint,
-                ..
-            } => {
-                self.post(
-                    "/register_endpoint",
-                    &RegisterEndpointBody {
-                        task_id: task_id?,
-                        instance_id: self.instance_id,
-                        namespace,
-                        component,
-                        endpoint,
-                    },
-                )
-                .await?;
-            }
-            DiscoverySpec::Model {
-                namespace,
-                component,
-                endpoint,
-                card_json,
-                model_suffix,
-            } => {
-                self.post(
-                    "/register_model",
-                    &RegisterModelBody {
-                        task_id: task_id?,
-                        instance_id: self.instance_id,
-                        namespace,
-                        component,
-                        endpoint,
-                        card_json,
-                        model_suffix: model_suffix.as_deref(),
-                    },
-                )
-                .await?;
-            }
-            DiscoverySpec::EventChannel { .. } => {}
-        }
+        self.push_registration(&spec).await?;
+        self.self_registered
+            .write()
+            .await
+            .insert(instance.id(), instance.clone());
         Ok(instance)
     }
 
     async fn unregister(&self, instance: DiscoveryInstance) -> Result<()> {
+        self.self_registered.write().await.remove(&instance.id());
         match &instance {
             DiscoveryInstance::Endpoint(inst) => {
                 self.post(
